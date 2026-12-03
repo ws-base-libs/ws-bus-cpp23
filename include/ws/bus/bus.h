@@ -4,16 +4,19 @@
 #include <ws/bus/bus_error.h>
 #include <ws/bus/ring_buffer.h>
 
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <typeindex>
 #include <utility>
+#include <vector>
 
 namespace ws::core::bus {
 
@@ -22,10 +25,23 @@ inline constexpr CorrelationId kNoCorrelationId = 0;
 
 [[nodiscard]] CorrelationId next_correlation_id() noexcept;
 
+struct MessageContext {
+  CorrelationId correlation_id = kNoCorrelationId;
+  std::string source{};
+
+  [[nodiscard]] constexpr bool operator==(const MessageContext&) const = default;
+};
+
+[[nodiscard]] const std::optional<MessageContext>& current_context() noexcept;
+[[nodiscard]] std::optional<CorrelationId> current_correlation_id() noexcept;
+[[nodiscard]] std::optional<std::string> current_source();
+[[nodiscard]] std::vector<std::string> describe_context(const MessageContext& context);
+
 struct EnvelopeMeta {
   CorrelationId correlation_id = kNoCorrelationId;
   std::uint64_t sequence = 0;
-  std::string target;
+  std::string target{};
+  std::string source{};
 };
 
 template <typename T>
@@ -41,12 +57,13 @@ struct CommandEnvelope {
 };
 
 struct CommandOptions {
-  std::string target;
+  std::string target{};
   CorrelationId correlation_id = kNoCorrelationId;
+  std::string source{};
 };
 
 struct EndpointConfig {
-  std::string name;
+  std::string name{};
   std::size_t queue_capacity = 64;
   OverflowPolicy overflow_policy = OverflowPolicy::Reject;
 };
@@ -64,9 +81,40 @@ namespace detail {
 
 struct BusState;
 using ErasedHandler = std::function<BusResult<void>(const void*)>;
+using ErasedRequestHandler = std::function<BusResult<std::shared_ptr<void>>(const void*)>;
 
 template <typename R>
 concept HandlerReturnType = std::same_as<R, void> || std::same_as<R, BusResult<void>>;
+
+template <typename T>
+struct UnwrapBusResult {
+  static constexpr bool is_bus_result = false;
+  using value_type = std::decay_t<T>;
+};
+
+template <typename T>
+struct UnwrapBusResult<BusResult<T>> {
+  static constexpr bool is_bus_result = true;
+  using value_type = std::decay_t<T>;
+};
+
+template <typename R>
+concept RequestReplyReturnType =
+    !std::is_void_v<R> &&
+    !std::is_void_v<typename UnwrapBusResult<std::remove_cvref_t<R>>::value_type>;
+
+template <typename RequestT, typename HandlerT>
+decltype(auto) invoke_request_handler(HandlerT& fn, const CommandEnvelope<RequestT>& envelope) {
+  if constexpr (std::invocable<HandlerT&, const CommandEnvelope<RequestT>&>) {
+    return fn(envelope);
+  } else if constexpr (std::invocable<HandlerT&, const RequestT&, const EnvelopeMeta&>) {
+    return fn(envelope.payload, envelope.meta);
+  } else if constexpr (std::invocable<HandlerT&, const RequestT&, CorrelationId>) {
+    return fn(envelope.payload, envelope.meta.correlation_id);
+  } else {
+    return fn(envelope.payload);
+  }
+}
 
 }  // namespace detail
 
@@ -85,6 +133,20 @@ concept CommandHandlerFor =
      detail::HandlerReturnType<std::invoke_result_t<Handler&, const Command&, CorrelationId>>) ||
     (std::invocable<Handler&, const Command&> &&
      detail::HandlerReturnType<std::invoke_result_t<Handler&, const Command&>>);
+
+template <typename Handler, typename Request>
+concept RequestHandlerFor =
+    (std::invocable<Handler&, const CommandEnvelope<Request>&> &&
+     detail::RequestReplyReturnType<
+         std::invoke_result_t<Handler&, const CommandEnvelope<Request>&>>) ||
+    (std::invocable<Handler&, const Request&, const EnvelopeMeta&> &&
+     detail::RequestReplyReturnType<
+         std::invoke_result_t<Handler&, const Request&, const EnvelopeMeta&>>) ||
+    (std::invocable<Handler&, const Request&, CorrelationId> &&
+     detail::RequestReplyReturnType<
+         std::invoke_result_t<Handler&, const Request&, CorrelationId>>) ||
+    (std::invocable<Handler&, const Request&> &&
+     detail::RequestReplyReturnType<std::invoke_result_t<Handler&, const Request&>>);
 
 class SubscriptionHandle {
  public:
@@ -203,18 +265,26 @@ class Bus {
   }
 
   template <typename Event>
-  [[nodiscard]] BusResult<void> publish(Event event,
-                                        CorrelationId correlation_id = kNoCorrelationId) {
+  [[nodiscard]] BusResult<void> publish(Event event, MessageContext context) {
     using EventT = std::decay_t<Event>;
+    const MessageContext effective = resolve_publish_context(std::move(context));
     const std::uint64_t seq = allocate_sequence();
     auto envelope = std::make_shared<const EventEnvelope<EventT>>(
         EventEnvelope<EventT>{.payload = std::move(event),
                               .meta = EnvelopeMeta{
-                                  .correlation_id = correlation_id,
+                                  .correlation_id = effective.correlation_id,
                                   .sequence = seq,
                                   .target = {},
+                                  .source = effective.source,
                               }});
-    return publish_erased(std::type_index(typeid(EventT)), envelope);
+    return publish_erased(std::type_index(typeid(EventT)), envelope, effective);
+  }
+
+  template <typename Event>
+  [[nodiscard]] BusResult<void> publish(Event event,
+                                        CorrelationId correlation_id = kNoCorrelationId) {
+    return publish(std::move(event),
+                   MessageContext{.correlation_id = correlation_id, .source = {}});
   }
 
   template <typename Command, typename Handler>
@@ -264,18 +334,19 @@ class Bus {
   [[nodiscard]] BusResult<CorrelationId> send_command(Command command,
                                                       CommandOptions options = {}) {
     using CommandT = std::decay_t<Command>;
-    const CorrelationId effective_id =
-        options.correlation_id == kNoCorrelationId ? next_correlation_id() : options.correlation_id;
+    const MessageContext effective =
+        resolve_command_context(options.correlation_id, std::move(options.source));
     const std::uint64_t seq = allocate_sequence();
     auto target_copy = options.target;
     auto envelope = std::make_shared<const CommandEnvelope<CommandT>>(
         CommandEnvelope<CommandT>{.payload = std::move(command),
                                   .meta = EnvelopeMeta{
-                                      .correlation_id = effective_id,
+                                      .correlation_id = effective.correlation_id,
                                       .sequence = seq,
                                       .target = std::move(options.target),
+                                      .source = effective.source,
                                   }});
-    return send_command_erased(std::type_index(typeid(CommandT)), target_copy, effective_id,
+    return send_command_erased(std::type_index(typeid(CommandT)), target_copy, effective,
                                std::move(envelope));
   }
 
@@ -285,7 +356,68 @@ class Bus {
     return send_command(std::move(command), CommandOptions{
                                                 .target = std::move(target),
                                                 .correlation_id = correlation_id,
+                                                .source = {},
                                             });
+  }
+
+  template <typename Request, typename Handler>
+    requires RequestHandlerFor<std::decay_t<Handler>, std::decay_t<Request>>
+  [[nodiscard]] BusResult<RegistrationHandle> register_request_handler(
+      const std::shared_ptr<Endpoint>& endpoint, Handler&& handler, std::string target = {}) {
+    using RequestT = std::decay_t<Request>;
+    using HandlerT = std::decay_t<Handler>;
+    using RawReturn = decltype(detail::invoke_request_handler<RequestT>(
+        std::declval<HandlerT&>(), std::declval<const CommandEnvelope<RequestT>&>()));
+    using Unwrapped = detail::UnwrapBusResult<std::remove_cvref_t<RawReturn>>;
+    using ReplyT = typename Unwrapped::value_type;
+
+    auto wrapped = std::make_shared<detail::ErasedRequestHandler>(
+        [fn = HandlerT(std::forward<Handler>(handler))](
+            const void* raw) mutable -> BusResult<std::shared_ptr<void>> {
+          const auto& envelope = *static_cast<const CommandEnvelope<RequestT>*>(raw);
+          if constexpr (Unwrapped::is_bus_result) {
+            BusResult<ReplyT> result = detail::invoke_request_handler<RequestT>(fn, envelope);
+            if (!result.has_value()) {
+              return ws::unexpected_error(std::move(result.error()));
+            }
+            return std::static_pointer_cast<void>(std::make_shared<ReplyT>(std::move(*result)));
+          } else {
+            return std::static_pointer_cast<void>(
+                std::make_shared<ReplyT>(detail::invoke_request_handler<RequestT>(fn, envelope)));
+          }
+        });
+
+    return register_request_erased(endpoint, std::type_index(typeid(RequestT)),
+                                   std::type_index(typeid(ReplyT)), std::move(target),
+                                   std::move(wrapped));
+  }
+
+  template <typename Reply, typename Request>
+    requires(!std::is_void_v<std::decay_t<Reply>>)
+  [[nodiscard]] BusResult<Reply> send_request(
+      Request request, CommandOptions options = {},
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+    using ReplyT = std::decay_t<Reply>;
+    using RequestT = std::decay_t<Request>;
+    const MessageContext effective =
+        resolve_command_context(options.correlation_id, std::move(options.source));
+    const std::uint64_t seq = allocate_sequence();
+    auto target_copy = options.target;
+    auto envelope = std::make_shared<const CommandEnvelope<RequestT>>(
+        CommandEnvelope<RequestT>{.payload = std::move(request),
+                                  .meta = EnvelopeMeta{
+                                      .correlation_id = effective.correlation_id,
+                                      .sequence = seq,
+                                      .target = std::move(options.target),
+                                      .source = effective.source,
+                                  }});
+    auto raw_reply =
+        send_request_erased(std::type_index(typeid(RequestT)), std::type_index(typeid(ReplyT)),
+                            target_copy, effective, std::move(envelope), timeout);
+    if (!raw_reply.has_value()) {
+      return ws::unexpected_error(std::move(raw_reply.error()));
+    }
+    return std::move(*static_cast<ReplyT*>(raw_reply->get()));
   }
 
   // Drains all non-worker endpoints until quiescent (up to max_rounds passes).
@@ -296,6 +428,37 @@ class Bus {
   [[nodiscard]] BusResult<std::size_t> stop_and_drain();
 
  private:
+  [[nodiscard]] static MessageContext resolve_publish_context(MessageContext context) {
+    if (const auto& ambient = current_context(); ambient.has_value()) {
+      if (context.correlation_id == kNoCorrelationId) {
+        context.correlation_id = ambient->correlation_id;
+      }
+      if (context.source.empty()) {
+        context.source = ambient->source;
+      }
+    }
+    return context;
+  }
+
+  [[nodiscard]] static MessageContext resolve_command_context(CorrelationId correlation_id,
+                                                              std::string source) {
+    if (const auto& ambient = current_context(); ambient.has_value()) {
+      if (correlation_id == kNoCorrelationId && ambient->correlation_id != kNoCorrelationId) {
+        correlation_id = ambient->correlation_id;
+      }
+      if (source.empty()) {
+        source = ambient->source;
+      }
+    }
+    if (correlation_id == kNoCorrelationId) {
+      correlation_id = next_correlation_id();
+    }
+    return MessageContext{
+        .correlation_id = correlation_id,
+        .source = std::move(source),
+    };
+  }
+
   [[nodiscard]] std::uint64_t allocate_sequence() noexcept;
 
   [[nodiscard]] BusResult<SubscriptionHandle> subscribe_erased(
@@ -303,7 +466,8 @@ class Bus {
       std::shared_ptr<detail::ErasedHandler> handler);
 
   [[nodiscard]] BusResult<void> publish_erased(std::type_index event_type,
-                                               const std::shared_ptr<const void>& envelope);
+                                               const std::shared_ptr<const void>& envelope,
+                                               const MessageContext& context);
 
   [[nodiscard]] BusResult<RegistrationHandle> register_command_erased(
       const std::shared_ptr<Endpoint>& endpoint, std::type_index command_type, std::string target,
@@ -311,8 +475,18 @@ class Bus {
 
   [[nodiscard]] BusResult<CorrelationId> send_command_erased(std::type_index command_type,
                                                              std::string_view target,
-                                                             CorrelationId correlation_id,
+                                                             const MessageContext& context,
                                                              std::shared_ptr<const void> envelope);
+
+  [[nodiscard]] BusResult<RegistrationHandle> register_request_erased(
+      const std::shared_ptr<Endpoint>& endpoint, std::type_index request_type,
+      std::type_index reply_type, std::string target,
+      std::shared_ptr<detail::ErasedRequestHandler> handler);
+
+  [[nodiscard]] BusResult<std::shared_ptr<void>> send_request_erased(
+      std::type_index request_type, std::type_index reply_type, std::string_view target,
+      const MessageContext& context, std::shared_ptr<const void> envelope,
+      std::optional<std::chrono::milliseconds> timeout);
 
   std::shared_ptr<detail::BusState> state_;
 };
@@ -326,6 +500,10 @@ using core::bus::CommandEnvelope;
 using core::bus::CommandHandlerFor;
 using core::bus::CommandOptions;
 using core::bus::CorrelationId;
+using core::bus::current_context;
+using core::bus::current_correlation_id;
+using core::bus::current_source;
+using core::bus::describe_context;
 using core::bus::Endpoint;
 using core::bus::EndpointConfig;
 using core::bus::EndpointStats;
@@ -334,8 +512,10 @@ using core::bus::EventEnvelope;
 using core::bus::EventHandlerFor;
 using core::bus::FatalHandler;
 using core::bus::kNoCorrelationId;
+using core::bus::MessageContext;
 using core::bus::next_correlation_id;
 using core::bus::RegistrationHandle;
+using core::bus::RequestHandlerFor;
 using core::bus::SubscriptionHandle;
 
 }  // namespace ws

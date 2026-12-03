@@ -16,6 +16,7 @@ enum class BusErrorCode : std::uint8_t {
   BusStopped,
   InvalidArgument,
   HandlerThrew,
+  Timeout,
 };
 
 using BusError = ws::Error<BusErrorCode>;
@@ -37,6 +38,8 @@ using BusResult = ws::Result<T, BusErrorCode>;
       return "InvalidArgument";
     case BusErrorCode::HandlerThrew:
       return "HandlerThrew";
+    case BusErrorCode::Timeout:
+      return "Timeout";
   }
   return "UnknownBusErrorCode";
 }

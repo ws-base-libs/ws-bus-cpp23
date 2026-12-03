@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,7 @@ enum class OverflowPolicy : std::uint8_t {
   DropOldest,
   DropNewest,
   Reject,
+  Block,
 };
 
 enum class PushStatus : std::uint8_t {
@@ -23,6 +25,32 @@ enum class PushStatus : std::uint8_t {
   DroppedOldest,
   DroppedNewest,
 };
+
+[[nodiscard]] constexpr std::string_view to_string(OverflowPolicy policy) noexcept {
+  switch (policy) {
+    case OverflowPolicy::DropOldest:
+      return "DropOldest";
+    case OverflowPolicy::DropNewest:
+      return "DropNewest";
+    case OverflowPolicy::Reject:
+      return "Reject";
+    case OverflowPolicy::Block:
+      return "Block";
+  }
+  return "UnknownOverflowPolicy";
+}
+
+[[nodiscard]] constexpr std::string_view to_string(PushStatus status) noexcept {
+  switch (status) {
+    case PushStatus::Enqueued:
+      return "Enqueued";
+    case PushStatus::DroppedOldest:
+      return "DroppedOldest";
+    case PushStatus::DroppedNewest:
+      return "DroppedNewest";
+  }
+  return "UnknownPushStatus";
+}
 
 struct RingBufferStats {
   std::size_t pushed_count = 0;
@@ -59,7 +87,7 @@ class RingBuffer {
     requires std::constructible_from<T, Args...>
   [[nodiscard]] BusResult<PushStatus> emplace(Args&&... args) {
     if (capacity_ == 0) {
-      if (policy_ == OverflowPolicy::Reject) {
+      if (policy_ == OverflowPolicy::Reject || policy_ == OverflowPolicy::Block) {
         ++stats_.rejected_count;
         return ws::unexpected_error(BusErrorCode::QueueFull, "ring buffer has zero capacity");
       }
@@ -70,6 +98,7 @@ class RingBuffer {
     if (size_ == capacity_) {
       switch (policy_) {
         case OverflowPolicy::Reject:
+        case OverflowPolicy::Block:
           ++stats_.rejected_count;
           return ws::unexpected_error(BusErrorCode::QueueFull, "ring buffer is full");
         case OverflowPolicy::DropNewest:
@@ -173,6 +202,7 @@ using core::bus::OverflowPolicy;
 using core::bus::PushStatus;
 using core::bus::RingBuffer;
 using core::bus::RingBufferStats;
+using core::bus::to_string;
 
 }  // namespace ws
 

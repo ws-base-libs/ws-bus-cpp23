@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ws_bus_cpp23 VERSION 0.1.0 LANGUAGES CXX)
+project(ws_bus_cpp23 VERSION 0.2.0 LANGUAGES CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
   set(CMAKE_CXX_STANDARD 23)

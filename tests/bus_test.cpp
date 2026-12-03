@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,6 +42,42 @@ struct ComputeCommand {
 
 struct ComputeReplyEvent {
   int result = 0;
+};
+
+struct LookupRequest {
+  int key = 0;
+};
+
+struct LookupReply {
+  std::string label;
+  ws::CorrelationId correlation_id = ws::kNoCorrelationId;
+  std::string source;
+};
+
+struct MoveOnlyReply {
+  std::unique_ptr<int> value;
+};
+
+class OrderedTrace {
+ public:
+  void record(std::string entry) {
+    std::scoped_lock lock(mutex_);
+    entries_.push_back(std::move(entry));
+  }
+
+  [[nodiscard]] int index_of(const std::string& entry) const {
+    std::scoped_lock lock(mutex_);
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+      if (entries_[i] == entry) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> entries_;
 };
 
 void check_true(bool condition) { CHECK(condition); }
@@ -786,4 +824,595 @@ TEST_CASE("SubscriptionHandle outliving Bus is safe and release() detaches lifet
   }
   check_true(!dangling_sub.active());
   dangling_sub.unsubscribe();
+}
+
+TEST_CASE("to_string covers BusErrorCode, OverflowPolicy, and PushStatus",
+          "[bus][error][ring_buffer]") {
+  check_eq(ws::to_string(ws::BusErrorCode::Timeout), "Timeout");
+
+  check_eq(ws::to_string(ws::OverflowPolicy::DropOldest), "DropOldest");
+  check_eq(ws::to_string(ws::OverflowPolicy::DropNewest), "DropNewest");
+  check_eq(ws::to_string(ws::OverflowPolicy::Reject), "Reject");
+  check_eq(ws::to_string(ws::OverflowPolicy::Block), "Block");
+
+  check_eq(ws::to_string(ws::PushStatus::Enqueued), "Enqueued");
+  check_eq(ws::to_string(ws::PushStatus::DroppedOldest), "DroppedOldest");
+  check_eq(ws::to_string(ws::PushStatus::DroppedNewest), "DroppedNewest");
+
+  // Direct RingBuffer usage with OverflowPolicy::Block remains non-blocking and returns QueueFull.
+  ws::RingBuffer<int> buf(2, ws::OverflowPolicy::Block);
+  check_eq(buf.push(1).value(), ws::PushStatus::Enqueued);
+  check_eq(buf.push(2).value(), ws::PushStatus::Enqueued);
+  check_error_code(buf.push(3), ws::BusErrorCode::QueueFull);
+  check_eq(buf.stats().rejected_count, std::size_t{1});
+}
+
+TEST_CASE("OverflowPolicy::Block applies backpressure until consumer drains without losing events",
+          "[bus][backpressure][tsan]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint(
+      {.name = "block-ep", .queue_capacity = 1, .overflow_policy = ws::OverflowPolicy::Block});
+  require_true(ep.has_value());
+
+  OrderedTrace trace;
+  std::latch handler_started{1};
+  std::latch release_handler{1};
+
+  auto sub = bus.subscribe<TelemetryEvent>(*ep, [&](const TelemetryEvent& ev) {
+    if (ev.seq == 1) {
+      trace.record("handle-start:1");
+      handler_started.count_down();
+      release_handler.wait();
+      trace.record("handle-end:1");
+    } else {
+      trace.record("handle:" + std::to_string(ev.seq));
+    }
+  });
+  require_true(sub.has_value());
+  require_true((*ep)->start_worker().has_value());
+
+  // #1 is popped immediately by the worker and held inside the handler.
+  require_true(bus.publish(TelemetryEvent{.producer_id = 0, .seq = 1}).has_value());
+  handler_started.wait();
+
+  // #2 fills the single queue slot.
+  require_true(bus.publish(TelemetryEvent{.producer_id = 0, .seq = 2}).has_value());
+
+  // #3 must block until #1 finishes and the worker pops #2.
+  std::atomic<bool> publish3_ok{false};
+  std::thread publisher([&] {
+    auto res = bus.publish(TelemetryEvent{.producer_id = 0, .seq = 3});
+    publish3_ok.store(res.has_value(), std::memory_order_release);
+    trace.record("publish-done:3");
+  });
+
+  // Give publisher a brief chance to reach the blocking wait, then release the handler.
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  release_handler.count_down();
+  publisher.join();
+
+  require_true(bus.stop_and_drain().has_value());
+  check_true(publish3_ok.load(std::memory_order_acquire));
+
+  const int end1 = trace.index_of("handle-end:1");
+  const int done3 = trace.index_of("publish-done:3");
+  const int handle2 = trace.index_of("handle:2");
+  const int handle3 = trace.index_of("handle:3");
+  check_true(end1 >= 0);
+  check_true(done3 >= 0);
+  check_true(end1 < done3);
+  check_true(handle2 >= 0);
+  check_true(handle3 >= 0);
+  check_eq((*ep)->stats().dispatched_count, std::size_t{3});
+}
+
+TEST_CASE("OverflowPolicy::Block wakes blocked publishers with BusStopped on stop_and_drain",
+          "[bus][backpressure][lifecycle][tsan]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint(
+      {.name = "block-stop-ep", .queue_capacity = 1, .overflow_policy = ws::OverflowPolicy::Block});
+  require_true(ep.has_value());
+
+  std::atomic<int> handled{0};
+  auto sub = bus.subscribe<TelemetryEvent>(
+      *ep, [&](const TelemetryEvent&) { handled.fetch_add(1, std::memory_order_relaxed); });
+  require_true(sub.has_value());
+
+  // Manual endpoint (no worker): fill the single slot.
+  require_true(bus.publish(TelemetryEvent{.producer_id = 0, .seq = 1}).has_value());
+
+  std::latch entering_publish{1};
+  std::optional<ws::BusResult<void>> blocked_result;
+  std::thread blocked_pub([&] {
+    entering_publish.count_down();
+    blocked_result =
+        bus.publish(TelemetryEvent{.producer_id = 0, .seq = 2},
+                    ws::MessageContext{.correlation_id = 777, .source = "blocked-producer"});
+  });
+
+  entering_publish.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  require_true(bus.stop_and_drain().has_value());
+  blocked_pub.join();
+
+  require_true(blocked_result.has_value());
+  if (blocked_result.has_value()) {
+    check_error_code(*blocked_result, ws::BusErrorCode::BusStopped);
+    check_eq(blocked_result->error().source, std::optional<std::string>{"block-stop-ep"});
+    check_eq(blocked_result->error().context,
+             std::vector<std::string>{"correlation_id=777", "source=blocked-producer"});
+  }
+  check_eq(handled.load(), 1);
+}
+
+TEST_CASE("OverflowPolicy::Block prevents self-enqueue deadlock on the endpoint dispatch thread",
+          "[bus][backpressure]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint(
+      {.name = "self-block-ep", .queue_capacity = 1, .overflow_policy = ws::OverflowPolicy::Block});
+  require_true(ep.has_value());
+
+  std::optional<ws::BusResult<void>> first_self_pub;
+  std::optional<ws::BusResult<void>> second_self_pub;
+  int b_count = 0;
+
+  auto sub_a = bus.subscribe<ChainEventA>(*ep, [&](const ChainEventA&) {
+    // Queue is empty while ChainEventA is executing -> first self-publish succeeds.
+    first_self_pub = bus.publish(ChainEventB{.value = 1});
+    // Queue is now full (capacity 1) -> second self-publish must fail with QueueFull, not deadlock.
+    second_self_pub = bus.publish(ChainEventB{.value = 2});
+  });
+  auto sub_b = bus.subscribe<ChainEventB>(*ep, [&](const ChainEventB&) { ++b_count; });
+  require_true(sub_a.has_value());
+  require_true(sub_b.has_value());
+
+  require_true(bus.publish(ChainEventA{.value = 1}).has_value());
+  require_true((*ep)->poll_one().has_value());
+  require_true(first_self_pub.has_value());
+  if (first_self_pub.has_value()) {
+    check_true(first_self_pub->has_value());
+  }
+  require_true(second_self_pub.has_value());
+  if (second_self_pub.has_value()) {
+    check_error_code(*second_self_pub, ws::BusErrorCode::QueueFull);
+  }
+
+  require_true((*ep)->drain().has_value());
+  check_eq(b_count, 1);
+}
+
+TEST_CASE("Ambient MessageContext propagates across chained publishes and commands and restores",
+          "[bus][context]") {
+  check_true(!ws::current_context().has_value());
+  check_true(!ws::current_correlation_id().has_value());
+  check_true(!ws::current_source().has_value());
+
+  ws::Bus bus;
+  auto ep_a = bus.create_endpoint({.name = "ctx-a", .queue_capacity = 16});
+  auto ep_b = bus.create_endpoint({.name = "ctx-b", .queue_capacity = 16});
+  auto ep_cmd = bus.create_endpoint({.name = "ctx-cmd", .queue_capacity = 16});
+  require_true(ep_a.has_value());
+  require_true(ep_b.has_value());
+  require_true(ep_cmd.has_value());
+
+  std::optional<ws::MessageContext> seen_in_a;
+  std::optional<ws::CorrelationId> seen_cid_in_b;
+  std::optional<std::string> seen_src_in_b;
+  ws::EnvelopeMeta seen_cmd_meta{};
+
+  auto sub_a = bus.subscribe<ChainEventA>(*ep_a, [&](const ChainEventA& ev) {
+    seen_in_a = ws::current_context();
+    // Inherit both correlation_id and source automatically.
+    require_true(bus.publish(ChainEventB{.value = ev.value + 1}).has_value());
+  });
+  auto sub_b = bus.subscribe<ChainEventB>(*ep_b, [&](const ChainEventB& ev) {
+    seen_cid_in_b = ws::current_correlation_id();
+    seen_src_in_b = ws::current_source();
+    // Inherit ambient correlation_id and source in send_command.
+    require_true(bus.send_command(ComputeCommand{.operand = ev.value}).has_value());
+  });
+  auto reg_cmd = bus.register_command_handler<ComputeCommand>(
+      *ep_cmd, [&](const ws::CommandEnvelope<ComputeCommand>& env) { seen_cmd_meta = env.meta; });
+  require_true(sub_a.has_value());
+  require_true(sub_b.has_value());
+  require_true(reg_cmd.has_value());
+
+  const ws::CorrelationId root_cid = ws::next_correlation_id();
+  require_true(bus.publish(ChainEventA{.value = 10},
+                           ws::MessageContext{.correlation_id = root_cid, .source = "ingress-api"})
+                   .has_value());
+
+  require_true(bus.drain_all().has_value());
+
+  // Ambient context must be cleared outside dispatch.
+  check_true(!ws::current_context().has_value());
+  check_true(!ws::current_correlation_id().has_value());
+  check_true(!ws::current_source().has_value());
+
+  require_true(seen_in_a.has_value());
+  if (seen_in_a.has_value()) {
+    check_eq(*seen_in_a, (ws::MessageContext{.correlation_id = root_cid, .source = "ingress-api"}));
+  }
+  check_eq(seen_cid_in_b, std::optional<ws::CorrelationId>{root_cid});
+  check_eq(seen_src_in_b, std::optional<std::string>{"ingress-api"});
+  check_eq(seen_cmd_meta.correlation_id, root_cid);
+  check_eq(seen_cmd_meta.source, "ingress-api");
+}
+
+TEST_CASE("Ambient context restores after handler throws and attaches describe_context to BusError",
+          "[bus][context][exception]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint({.name = "ctx-throw-ep", .queue_capacity = 8});
+  require_true(ep.has_value());
+
+  auto sub = bus.subscribe<ChainEventA>(
+      *ep, [](const ChainEventA&) { throw std::runtime_error("boom with context"); });
+  require_true(sub.has_value());
+
+  const ws::CorrelationId cid = ws::next_correlation_id();
+  const ws::MessageContext ctx{.correlation_id = cid, .source = "scheduler"};
+  check_eq(ws::describe_context(ctx),
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=scheduler"});
+
+  require_true(bus.publish(ChainEventA{.value = 1}, ctx).has_value());
+  auto step = (*ep)->poll_one();
+  check_error_code(step, ws::BusErrorCode::HandlerThrew);
+  check_eq(step.error().source, std::optional<std::string>{"ctx-throw-ep"});
+  check_eq(step.error().context, ws::describe_context(ctx));
+  check_true(!ws::current_context().has_value());
+
+  // NoCommandHandler must populate source and context consistently.
+  auto missing = bus.send_command(
+      ComputeCommand{.operand = 5},
+      ws::CommandOptions{.target = "missing", .correlation_id = cid, .source = "cli"});
+  check_error_code(missing, ws::BusErrorCode::NoCommandHandler);
+  check_eq(missing.error().source, std::optional<std::string>{"ws::core::bus::Bus::send_command"});
+  check_eq(missing.error().context,
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=cli"});
+}
+
+TEST_CASE("Request/response supports typed replies, BusResult, targets, and move-only payloads",
+          "[bus][request][tsan]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint({.name = "rpc-ep", .queue_capacity = 16});
+  require_true(ep.has_value());
+  require_true((*ep)->start_worker().has_value());
+
+  auto reg_default = bus.register_request_handler<LookupRequest>(
+      *ep, [](const LookupRequest& req, const ws::EnvelopeMeta& meta) -> LookupReply {
+        return LookupReply{
+            .label = "default:" + std::to_string(req.key),
+            .correlation_id = meta.correlation_id,
+            .source = meta.source,
+        };
+      });
+  require_true(reg_default.has_value());
+
+  // Duplicate request handler on same (Request, target) must be rejected.
+  check_error_code(
+      bus.register_request_handler<LookupRequest>(*ep, [](const LookupRequest&) { return 1; }),
+      ws::BusErrorCode::DuplicateCommandHandler);
+  // Registering a fire-and-forget command handler on the same key must also be rejected.
+  check_error_code(bus.register_command_handler<LookupRequest>(*ep, [](const LookupRequest&) {}),
+                   ws::BusErrorCode::DuplicateCommandHandler);
+
+  // Targeted handler returning BusResult<LookupReply>.
+  auto reg_targeted = bus.register_request_handler<LookupRequest>(
+      *ep,
+      [](const ws::CommandEnvelope<LookupRequest>& env) -> ws::BusResult<LookupReply> {
+        if (env.payload.key < 0) {
+          return ws::unexpected_error(ws::BusErrorCode::InvalidArgument,
+                                      "key must be non-negative");
+        }
+        return LookupReply{
+            .label = "targeted:" + std::to_string(env.payload.key),
+            .correlation_id = env.meta.correlation_id,
+            .source = env.meta.source,
+        };
+      },
+      "checked");
+  require_true(reg_targeted.has_value());
+
+  // Move-only reply type.
+  auto reg_move_only = bus.register_request_handler<ComputeCommand>(
+      *ep, [](const ComputeCommand& cmd) -> MoveOnlyReply {
+        return MoveOnlyReply{.value = std::make_unique<int>(cmd.operand * 3)};
+      });
+  require_true(reg_move_only.has_value());
+
+  const ws::CorrelationId cid = ws::next_correlation_id();
+  auto reply = bus.send_request<LookupReply>(
+      LookupRequest{.key = 42},
+      ws::CommandOptions{.target = {}, .correlation_id = cid, .source = "frontend"});
+  require_true(reply.has_value());
+  check_eq(reply->label, "default:42");
+  check_eq(reply->correlation_id, cid);
+  check_eq(reply->source, "frontend");
+
+  auto ok_targeted = bus.send_request<LookupReply>(
+      LookupRequest{.key = 7}, ws::CommandOptions{.target = "checked", .source = "admin"});
+  require_true(ok_targeted.has_value());
+  check_eq(ok_targeted->label, "targeted:7");
+  check_eq(ok_targeted->source, "admin");
+
+  auto err_targeted = bus.send_request<LookupReply>(
+      LookupRequest{.key = -1},
+      ws::CommandOptions{.target = "checked", .correlation_id = cid, .source = "admin"});
+  check_error_code(err_targeted, ws::BusErrorCode::InvalidArgument);
+  check_eq(err_targeted.error().source, std::optional<std::string>{"rpc-ep"});
+  check_eq(err_targeted.error().context,
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=admin"});
+
+  auto move_reply = bus.send_request<MoveOnlyReply>(ComputeCommand{.operand = 11});
+  require_true(move_reply.has_value());
+  require_true(move_reply->value != nullptr);
+  check_eq(*move_reply->value, 33);
+
+  // Reply type mismatch must fail safely with InvalidArgument (never unsafe cast).
+  auto mismatch = bus.send_request<int>(
+      LookupRequest{.key = 1}, ws::CommandOptions{.correlation_id = cid, .source = "mismatch"});
+  check_error_code(mismatch, ws::BusErrorCode::InvalidArgument);
+  check_eq(mismatch.error().source, std::optional<std::string>{"ws::core::bus::Bus::send_request"});
+  check_eq(mismatch.error().context,
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=mismatch"});
+
+  // Missing request handler must populate source and context.
+  auto missing = bus.send_request<LookupReply>(
+      LookupRequest{.key = 1},
+      ws::CommandOptions{.target = "absent", .correlation_id = cid, .source = "caller"});
+  check_error_code(missing, ws::BusErrorCode::NoCommandHandler);
+  check_eq(missing.error().source, std::optional<std::string>{"ws::core::bus::Bus::send_request"});
+  check_eq(missing.error().context,
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=caller"});
+
+  require_true(bus.stop_and_drain().has_value());
+}
+
+TEST_CASE("Request/response handles exceptions, timeouts, same-endpoint deadlock, and shutdown",
+          "[bus][request][tsan]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint(
+      {.name = "rpc-guard-ep", .queue_capacity = 1, .overflow_policy = ws::OverflowPolicy::Block});
+  require_true(ep.has_value());
+  require_true((*ep)->start_worker().has_value());
+
+  std::atomic<int> fatal_count{0};
+  bus.set_fatal_handler([&](const ws::BusError& err) {
+    if (err.code == ws::BusErrorCode::HandlerThrew) {
+      fatal_count.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  // Exception firewall on request handlers.
+  auto throw_reg =
+      bus.register_request_handler<ComputeCommand>(*ep, [](const ComputeCommand& cmd) -> int {
+        if (cmd.operand == 1) {
+          throw std::runtime_error("rpc exploded");
+        }
+        throw 99;
+      });
+  require_true(throw_reg.has_value());
+
+  const ws::CorrelationId cid = ws::next_correlation_id();
+  auto threw_std = bus.send_request<int>(
+      ComputeCommand{.operand = 1}, ws::CommandOptions{.correlation_id = cid, .source = "client"});
+  check_error_code(threw_std, ws::BusErrorCode::HandlerThrew);
+  check_eq(threw_std.error().message, std::optional<std::string>{"rpc exploded"});
+  check_eq(threw_std.error().source, std::optional<std::string>{"rpc-guard-ep"});
+  check_eq(threw_std.error().context,
+           std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=client"});
+
+  auto threw_unknown = bus.send_request<int>(ComputeCommand{.operand = 2});
+  check_error_code(threw_unknown, ws::BusErrorCode::HandlerThrew);
+  check_eq(fatal_count.load(), 2);
+  throw_reg->unsubscribe();
+
+  // Same-endpoint deadlock protection.
+  std::optional<ws::BusResult<int>> self_call_result;
+  auto deadlock_reg =
+      bus.register_request_handler<LookupRequest>(*ep, [&](const LookupRequest& req) -> int {
+        if (req.key == 0) {
+          self_call_result = bus.send_request<int>(LookupRequest{.key = 1});
+        }
+        return req.key;
+      });
+  require_true(deadlock_reg.has_value());
+
+  auto outer = bus.send_request<int>(
+      LookupRequest{.key = 0}, ws::CommandOptions{.correlation_id = cid, .source = "reentrant"});
+  require_true(outer.has_value());
+  check_eq(*outer, 0);
+  require_true(self_call_result.has_value());
+  if (self_call_result.has_value()) {
+    check_error_code(*self_call_result, ws::BusErrorCode::InvalidArgument);
+    check_eq(self_call_result->error().message,
+             std::optional<std::string>{
+                 "cannot block on send_request targeting the current endpoint thread"});
+    check_eq(self_call_result->error().context,
+             std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=reentrant"});
+  }
+  deadlock_reg->unsubscribe();
+
+  // Timeout expiration + safe late completion + stop_and_drain wakeup.
+  std::latch slow_started{1};
+  std::latch allow_slow_finish{1};
+  auto slow_reg =
+      bus.register_request_handler<LookupRequest>(*ep, [&](const LookupRequest& req) -> int {
+        if (req.key == 100) {
+          slow_started.count_down();
+          allow_slow_finish.wait();
+        }
+        return req.key;
+      });
+  require_true(slow_reg.has_value());
+
+  // Negative timeout rejected cleanly.
+  check_error_code(
+      bus.send_request<int>(LookupRequest{.key = 1}, {}, std::chrono::milliseconds{-1}),
+      ws::BusErrorCode::InvalidArgument);
+
+  auto timed_out =
+      bus.send_request<int>(LookupRequest{.key = 100},
+                            ws::CommandOptions{.correlation_id = cid, .source = "timeout-caller"},
+                            std::chrono::milliseconds{20});
+  check_error_code(timed_out, ws::BusErrorCode::Timeout);
+  check_eq(timed_out.error().source,
+           std::optional<std::string>{"ws::core::bus::Bus::send_request"});
+  check_eq(
+      timed_out.error().context,
+      std::vector<std::string>{"correlation_id=" + std::to_string(cid), "source=timeout-caller"});
+
+  // Ensure the slow handler is running; fill the 1-slot queue with a second request, then block a
+  // third request in enqueue() and verify stop_and_drain wakes it cleanly with BusStopped.
+  slow_started.wait();
+  std::optional<ws::BusResult<int>> second_res;
+  std::thread second_req([&] { second_res = bus.send_request<int>(LookupRequest{.key = 200}); });
+
+  // Wait until the single queue slot is occupied by request 200.
+  while ((*ep)->pending_count() == 0) {
+    std::this_thread::yield();
+  }
+
+  std::optional<ws::BusResult<int>> stopped_req;
+  std::latch third_entering{1};
+  std::thread third_req([&] {
+    third_entering.count_down();
+    stopped_req = bus.send_request<int>(LookupRequest{.key = 300});
+  });
+
+  third_entering.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+  // Unblock slow handler while stop_and_drain runs concurrently.
+  std::optional<ws::BusResult<std::size_t>> stop_res;
+  std::thread stopper([&] { stop_res = bus.stop_and_drain(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  allow_slow_finish.count_down();
+
+  stopper.join();
+  second_req.join();
+  third_req.join();
+
+  require_true(stop_res.has_value());
+  if (stop_res.has_value()) {
+    check_true(stop_res->has_value());
+  }
+  require_true(second_res.has_value());
+  if (second_res.has_value()) {
+    require_true(second_res->has_value());
+    check_eq(**second_res, 200);
+  }
+  require_true(stopped_req.has_value());
+  if (stopped_req.has_value()) {
+    check_error_code(*stopped_req, ws::BusErrorCode::BusStopped);
+  }
+
+  // Post-stop send_request must immediately return BusStopped.
+  check_error_code(bus.send_request<int>(LookupRequest{.key = 400}), ws::BusErrorCode::BusStopped);
+}
+
+TEST_CASE("Request/response handles concurrent callers and DropOldest eviction safely",
+          "[bus][request][concurrency][tsan]") {
+  ws::Bus bus;
+  auto worker_ep = bus.create_endpoint({.name = "rpc-tsan-worker",
+                                        .queue_capacity = 64,
+                                        .overflow_policy = ws::OverflowPolicy::Block});
+  auto drop_ep = bus.create_endpoint({.name = "rpc-drop-ep",
+                                      .queue_capacity = 1,
+                                      .overflow_policy = ws::OverflowPolicy::DropOldest});
+  require_true(worker_ep.has_value());
+  require_true(drop_ep.has_value());
+
+  auto reg_worker = bus.register_request_handler<ComputeCommand>(
+      *worker_ep, [](const ComputeCommand& cmd) -> int { return cmd.operand * 2; });
+  auto reg_drop = bus.register_request_handler<LookupRequest>(
+      *drop_ep, [](const LookupRequest& req) -> int { return req.key; });
+  require_true(reg_worker.has_value());
+  require_true(reg_drop.has_value());
+  require_true((*worker_ep)->start_worker().has_value());
+
+  // Multi-threaded concurrent send_request stress test.
+  constexpr int kThreads = 4;
+  constexpr int kCallsPerThread = 50;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> callers;
+  callers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    callers.emplace_back([&, t] {
+      for (int i = 0; i < kCallsPerThread; ++i) {
+        const int input = (t * 1000) + i;
+        auto res =
+            bus.send_request<int>(ComputeCommand{.operand = input},
+                                  ws::CommandOptions{.source = "caller-" + std::to_string(t)});
+        if (!res.has_value() || *res != input * 2) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& caller : callers) {
+    caller.join();
+  }
+  check_eq(failures.load(), 0);
+
+  // DropOldest eviction must wake evicted request cleanly with QueueFull rather than hanging.
+  std::optional<ws::BusResult<int>> evicted_result;
+  std::thread evicted_caller(
+      [&] { evicted_result = bus.send_request<int>(LookupRequest{.key = 1}); });
+  while ((*drop_ep)->pending_count() == 0) {
+    std::this_thread::yield();
+  }
+
+  std::optional<ws::BusResult<int>> survivor_result;
+  std::thread survivor_caller(
+      [&] { survivor_result = bus.send_request<int>(LookupRequest{.key = 2}); });
+
+  evicted_caller.join();
+  require_true(evicted_result.has_value());
+  if (evicted_result.has_value()) {
+    check_error_code(*evicted_result, ws::BusErrorCode::QueueFull);
+  }
+
+  require_true((*drop_ep)->drain().has_value());
+  survivor_caller.join();
+  require_true(survivor_result.has_value());
+  if (survivor_result.has_value()) {
+    check_eq(survivor_result->value(), 2);
+  }
+
+  require_true(bus.stop_and_drain().has_value());
+}
+
+TEST_CASE("Request/response wakes cleanly on DropNewest and pre-dispatch unregistration",
+          "[bus][request][tsan]") {
+  ws::Bus bus;
+  auto ep = bus.create_endpoint({.name = "rpc-drop-newest",
+                                 .queue_capacity = 1,
+                                 .overflow_policy = ws::OverflowPolicy::DropNewest});
+  require_true(ep.has_value());
+
+  auto reg = bus.register_request_handler<LookupRequest>(
+      *ep, [](const LookupRequest& req) -> int { return req.key; });
+  require_true(reg.has_value());
+
+  // Enqueue request 1 onto manual endpoint (fills capacity 1), then call request 2 -> DropNewest
+  // returns QueueFull immediately instead of blocking.
+  std::optional<ws::BusResult<int>> first_res;
+  std::thread first_caller([&] { first_res = bus.send_request<int>(LookupRequest{.key = 1}); });
+  while ((*ep)->pending_count() == 0) {
+    std::this_thread::yield();
+  }
+
+  auto dropped = bus.send_request<int>(LookupRequest{.key = 2});
+  check_error_code(dropped, ws::BusErrorCode::QueueFull);
+
+  // Unregister handler before draining: queued request 1 must wake cleanly with NoCommandHandler.
+  reg->unsubscribe();
+  require_true((*ep)->drain().has_value());
+  first_caller.join();
+  require_true(first_res.has_value());
+  if (first_res.has_value()) {
+    check_error_code(*first_res, ws::BusErrorCode::NoCommandHandler);
+  }
 }
